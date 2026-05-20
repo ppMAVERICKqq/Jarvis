@@ -5,7 +5,9 @@
 # Install all dependencies with:
 #   pip install -r requirements.txt
 #
-# IMPORTANT: This project requires Python 3.10 or higher
+# IMPORTANT: This project requires Python 3.10–3.12 (Python 3.13 is NOT supported)
+# IMPORTANT: build123d and PySide6-WebEngine require Python <3.13
+# Recommended: conda create -n ada python=3.12 && conda activate ada
 # IMPORTANT: For PyTorch with CUDA support, install from pytorch.org:
 #   pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
 # =====================================================
@@ -15,6 +17,7 @@
 # -----------------------------------------------------
 PySide6>=6.10.0                # Qt GUI framework for Python
 PySide6-Fluent-Widgets>=1.10.0 # Fluent Design UI components (PySide6 version)
+PySide6-WebEngine>=6.10.0      # WebEngine for in-app 3D STL viewer (CAD Agent) — requires Python <3.13
 darkdetect>=0.8.0              # Detect system dark/light mode
 markdown>=3.4.0                # Markdown rendering for chat messages
 pygments>=2.15.0               # Syntax highlighting for code blocks
@@ -39,6 +42,11 @@ realtimestt>=0.3.0             # Real-time speech-to-text with wake word detecti
 PyAudio>=0.2.14                # Audio I/O for microphone access
 
 # -----------------------------------------------------
+# CAD Generation
+# -----------------------------------------------------
+build123d>=0.8.0               # Parametric CAD library (OCP-based, generates STL) — requires Python <3.13
+
+# -----------------------------------------------------
 # Browser Automation
 # -----------------------------------------------------
 playwright>=1.57.0             # Browser automation for web agent
@@ -48,12 +56,15 @@ playwright-stealth>=2.0.0      # Stealth mode for browser automation
 # Smart Home Control
 # -----------------------------------------------------
 python-kasa>=0.10.0            # TP-Link Kasa smart device control
+paramiko>=3.0.0                # SSH client for K1 printer control
 
 # -----------------------------------------------------
 # Web & API Integrations
 # -----------------------------------------------------
 requests>=2.32.0               # HTTP requests for API calls
 duckduckgo-search>=8.0.0       # DuckDuckGo search API (provides DDGS class)
+feedparser>=6.0.0              # RSS/Atom feed parsing for news fetching
+youtube-transcript-api>=0.6.0  # Fetch YouTube subtitles without audio download
 httpx>=0.28.0                  # Async HTTP client
 
 # -----------------------------------------------------

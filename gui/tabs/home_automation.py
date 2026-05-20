@@ -1,384 +1,454 @@
-import asyncio
+"""
+Environmental Control Dashboard — multi-provider, 3-filter grid.
+
+Architecture:
+  - _UnifiedFetchThread runs unified_entity_service.refresh_providers()
+    in background and emits the entity list when done.
+  - HomeAutomationTab shows 3 filter rows (Provider / Type / Zone).
+  - Selecting any filter calls _rebuild_grid() which applies all 3 filters
+    simultaneously and creates specialized entity cards.
+  - Camera cards own their own auto-refresh timers; we track them for cleanup.
+"""
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, Signal, QThread
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, 
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QScrollArea, QGridLayout, QPushButton
 )
-from PySide6.QtCore import Qt, Signal, QThread
-from PySide6.QtGui import QColor
-from qfluentwidgets import (
-    CardWidget, TitleLabel, BodyLabel, 
-    FluentIcon as FIF, IconWidget, SwitchButton, Slider,
-    ColorPickerButton, ToolButton
-)
+from qfluentwidgets import TitleLabel, BodyLabel, FluentIcon as FIF, ToolButton
 
-from core.kasa_control import kasa_manager
+from core.settings_store import settings
+from core.i18n import tr, i18n
 
-class DataFetchThread(QThread):
-    devices_found = Signal(list)
-    
+
+# ---------------------------------------------------------------------------
+# Constants / shared styles
+# ---------------------------------------------------------------------------
+
+_BTN_FILTER = """
+    QPushButton {
+        background-color: #1a2236; color: #6e7a8e;
+        border-radius: 15px; padding: 6px 16px; border: none; font-weight: bold;
+        font-size: 12px;
+    }
+    QPushButton:checked { background-color: #33b5e5; color: #0f1524; }
+    QPushButton:hover   { background-color: #232d45; }
+"""
+
+_BADGE_BASE = """
+    background-color: #0d121d;
+    border: 1px solid #1a2236;
+    border-radius: 16px;
+    padding: 6px 16px;
+    font-weight: bold;
+    font-size: 12px;
+"""
+
+# Map ADA entity type → display label for the Type filter row
+_TYPE_LABELS: dict[str, str] = {
+    "light":         "Lights",
+    "camera":        "Cameras",
+    "media_player":  "Media Players",
+    "sensor":        "Sensors",
+    "binary_sensor": "Binary Sensors",
+    "switch":        "Switches",
+    "unknown":       "Other",
+}
+
+_FIXED_ZONES = ["All", "Bureau", "Chambre", "Cuisine", "Chillout", "Extérieur", "Couloir", "Other"]
+
+
+# ---------------------------------------------------------------------------
+# Background fetch thread
+# ---------------------------------------------------------------------------
+
+class _UnifiedFetchThread(QThread):
+    """Runs refresh_providers() in background, emits list[Entity] when done."""
+    done = Signal(list)
+
     def run(self):
-        # Run async discovery in a synchronous wrapper
         try:
-            print("[HomeAutomation] Starting Kasa device discovery...")
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            devices_dict = loop.run_until_complete(kasa_manager.discover_devices())
-            loop.close()
-            # Convert dict to list for GUI
-            devices = list(devices_dict.values()) if isinstance(devices_dict, dict) else devices_dict
-            print(f"[HomeAutomation] Found {len(devices)} devices")
-            self.devices_found.emit(devices)
+            from core.unified_entities import unified_entity_service
+            unified_entity_service.refresh_providers()
+            self.done.emit(unified_entity_service.get_unified_entities())
         except Exception as e:
-            print(f"[HomeAutomation] Discovery error: {e}")
-            self.devices_found.emit([])
+            print(f"[HomeAutomation] Fetch failed: {e}")
+            self.done.emit([])
 
-class ActionThread(QThread):
-    finished = Signal(bool)
-    
-    def __init__(self, action, ip, *args):
-        super().__init__()
-        self.action = action
-        self.ip = ip
-        # Filter out any device objects from args - they can't be reused across event loops
-        self.args = tuple(arg for arg in args if not hasattr(arg, 'turn_on'))
-        
+
+# ---------------------------------------------------------------------------
+# Status badge thread (HA connectivity only)
+# ---------------------------------------------------------------------------
+
+class _HABadgeThread(QThread):
+    result = Signal(bool, bool)   # (enabled, connected)
+
     def run(self):
+        url = settings.get("home_assistant.url", "")
+        enabled = settings.get("home_assistant.enabled", False)
+        if not url or not enabled:
+            self.result.emit(False, False)
+            return
         try:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            success = False
-            # IMPORTANT: Always pass dev=None to force fresh device discovery
-            # Cached device objects are bound to their original event loop and
-            # will fail with "Event loop is closed" error if reused here
-            if self.action == "on":
-                success = loop.run_until_complete(kasa_manager.turn_on(self.ip, dev=None))
-            elif self.action == "off":
-                success = loop.run_until_complete(kasa_manager.turn_off(self.ip, dev=None))
-            elif self.action == "brightness":
-                level = self.args[0] if self.args else 100
-                success = loop.run_until_complete(kasa_manager.set_brightness(self.ip, level, dev=None))
-            elif self.action == "color":
-                h, s, v = self.args[0], self.args[1], self.args[2]
-                success = loop.run_until_complete(kasa_manager.set_hsv(self.ip, h, s, v, dev=None))
-            loop.close()
-            self.finished.emit(success)
-        except Exception as e:
-            print(f"[HomeAutomation] Action '{self.action}' error: {e}")
-            self.finished.emit(False)
+            from core.ha_control import ha_manager
+            ha_manager.reload_config()
+            connected = ha_manager.test_connection()
+            self.result.emit(True, connected)
+        except Exception:
+            self.result.emit(True, False)
 
-class DeviceCard(QFrame):
-    """
-    Card representing a single smart device.
-    """
-    def __init__(self, device_info, parent=None):
-        super().__init__(parent)
-        self.device_info = device_info
-        self.dev_obj = device_info.get('obj')  # Cache device object
-        self.ip = device_info['ip']
-        self.is_bulb = "Bulb" in device_info.get("type", "") or device_info.get("brightness") is not None
-        
-        self.setFixedSize(300, 160)
-        self.setStyleSheet("""
-            DeviceCard {
-                background-color: #1a2236;
-                border: 1px solid #2a3556;
-                border-radius: 20px;
-            }
-        """)
-        
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 20, 20, 20)
-        
-        # Header: Icon + Toggle
-        header = QHBoxLayout()
-        
-        # Icon Box
-        icon_box = QFrame()
-        icon_box.setFixedSize(40, 40)
-        icon_box.setStyleSheet("background-color: #232d45; border-radius: 12px;")
-        ib_layout = QVBoxLayout(icon_box)
-        ib_layout.setAlignment(Qt.AlignCenter)
-        ib_layout.setContentsMargins(0,0,0,0)
-        
-        icon = FIF.BRIGHTNESS if self.is_bulb else FIF.TILES
-        iw = IconWidget(icon)
-        iw.setFixedSize(20, 20)
-        ib_layout.addWidget(iw)
-        
-        header.addWidget(icon_box)
-        header.addStretch()
-        
-        self.toggle = SwitchButton()
-        self.toggle.setChecked(device_info['is_on'])
-        self.toggle.checkedChanged.connect(self._on_toggle)
-        header.addWidget(self.toggle)
-        
-        layout.addLayout(header)
-        
-        # Info
-        name_label = QLabel(device_info['alias'])
-        name_label.setStyleSheet("color: white; font-weight: bold; font-size: 16px; background: transparent;")
-        
-        status_label = QLabel("ONLINE")
-        status_label.setStyleSheet("color: #6e7a8e; font-size: 11px; font-weight: bold; spacing: 2px; background: transparent;")
-        
-        layout.addWidget(name_label)
-        layout.addWidget(status_label)
-        
-        layout.addWidget(name_label)
-        layout.addWidget(status_label)
-        
-        # Color & Brightness Controls
-        ctrl_layout = QHBoxLayout()
-        ctrl_layout.setContentsMargins(0, 5, 0, 0)
-        
-        # Brightness Bar (Only for bulbs)
-        if self.is_bulb:
-            self.slider = Slider(Qt.Horizontal)
-            self.slider.setRange(0, 100)
-            val = device_info.get('brightness')
-            self.slider.setValue(val if val is not None else 100)
-            self.slider.sliderReleased.connect(self._on_brightness_change)
-            ctrl_layout.addWidget(self.slider)
-        
-        # Color Picker (Only for color bulbs)
-        if device_info.get('is_color'):
-            self.color_btn = ColorPickerButton(QColor("#ffffff"), "Color")
-            self.color_btn.setFixedSize(30, 24)
-            # Use QColorDialog logic via signal usually, or custom
-            self.color_btn.colorChanged.connect(self._on_color_changed)
-            ctrl_layout.addWidget(self.color_btn)
-            
-        if self.is_bulb:
-            layout.addLayout(ctrl_layout)
-        else:
-            layout.addStretch()
-            
-    def _on_toggle(self, checked):
-        action = "on" if checked else "off"
-        self.worker = ActionThread(action, self.ip)
-        self.worker.start()
-        
-    def _on_brightness_change(self):
-        val = self.slider.value()
-        self.worker_b = ActionThread("brightness", self.ip, val)
-        self.worker_b.start()
 
-    def _on_color_changed(self, color):
-        # Convert QColor to HSV
-        h = color.hsvHue()
-        s = int(color.hsvSaturationF() * 100)
-        v = int(color.valueF() * 100)
-        
-        # Kasa expects h(0-360), s(0-100), v(0-100)
-        self.worker_c = ActionThread("color", self.ip, h, s, v)
-        self.worker_c.start()
+# ---------------------------------------------------------------------------
+# Filter row helper
+# ---------------------------------------------------------------------------
+
+def _make_filter_row(labels: list[str]) -> tuple[QHBoxLayout, dict[str, QPushButton]]:
+    """Build a horizontal row of checkable filter buttons. Returns layout + button dict."""
+    layout = QHBoxLayout()
+    layout.setSpacing(8)
+    buttons: dict[str, QPushButton] = {}
+    for i, label in enumerate(labels):
+        btn = QPushButton(label)
+        btn.setCheckable(True)
+        btn.setChecked(i == 0)
+        btn.setStyleSheet(_BTN_FILTER)
+        buttons[label] = btn
+        layout.addWidget(btn)
+    layout.addStretch()
+    return layout, buttons
+
+
+# ---------------------------------------------------------------------------
+# Main tab
+# ---------------------------------------------------------------------------
 
 class HomeAutomationTab(QWidget):
-    """
-    Environmental Control Dashboard.
-    """
+    """Environmental Control Dashboard — multi-provider, 3-filter grid."""
+
+    navigate_to_settings = Signal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("homeAutomationView")
-        
-        main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(40, 40, 40, 40)
-        main_layout.setSpacing(30)
-        
-        # Header Section
-        self._setup_header(main_layout)
-        
-        # Tabs / Filter
-        self._setup_filters(main_layout)
-        
-        # Device Grid
-        self.scroll = QScrollArea()
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setStyleSheet("background: transparent; border: none;")
-        
-        self.grid_widget = QWidget()
-        self.grid_widget.setStyleSheet("background: transparent;")
-        self.grid_layout = QGridLayout(self.grid_widget)
-        self.grid_layout.setSpacing(20)
-        self.grid_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        
-        self.scroll.setWidget(self.grid_widget)
-        main_layout.addWidget(self.scroll)
-        
-        # Load Devices
-        if kasa_manager.devices:
-            print("[HomeAutomation] Using cached devices")
-            self._on_devices_loaded(list(kasa_manager.devices.values()))
-        else:
-            self._load_devices()
 
-    def _setup_header(self, parent_layout):
+        self._all_entities: list = []
+        self._camera_cards: list = []
+        self._fetch_thread: _UnifiedFetchThread | None = None
+        self._destroyed = False
+
+        self._filter_provider = "All"
+        self._filter_type = "All"
+        self._filter_zone = "All"
+
+        # Provider name → id mapping (filled when entities arrive)
+        self._provider_names: dict[str, str] = {}   # display name → provider id
+
+        self._build_ui()
+        self._start_badge_check()
+        self._load_entities()
+
+        from PySide6.QtWidgets import QApplication
+        QApplication.instance().aboutToQuit.connect(self._cleanup)
+        i18n.language_changed.connect(self._on_language_changed)
+
+    # ------------------------------------------------------------------ #
+    # Build UI                                                             #
+    # ------------------------------------------------------------------ #
+
+    def _build_ui(self):
+        main = QVBoxLayout(self)
+        main.setContentsMargins(40, 40, 40, 40)
+        main.setSpacing(20)
+
+        # Header
+        self._build_header(main)
+
+        # ── Provider filter row ──────────────────────────────────────────
+        provider_header = QLabel("Providers")
+        provider_header.setStyleSheet("color: #6e7a8e; font-size: 11px; font-weight: bold;")
+        main.addWidget(provider_header)
+
+        self._provider_row_layout = QHBoxLayout()
+        self._provider_row_layout.setSpacing(8)
+        self._provider_row_btns: dict[str, QPushButton] = {}
+        self._provider_row_layout.addStretch()
+        main.addLayout(self._provider_row_layout)
+
+        # ── Type filter row ──────────────────────────────────────────────
+        type_header = QLabel("Type")
+        type_header.setStyleSheet("color: #6e7a8e; font-size: 11px; font-weight: bold;")
+        main.addWidget(type_header)
+
+        type_labels = ["All"] + list(_TYPE_LABELS.values())
+        type_row, self._type_btns = _make_filter_row(type_labels)
+        for label, btn in self._type_btns.items():
+            btn.clicked.connect(lambda _, l=label: self._on_type_filter(l))
+        main.addLayout(type_row)
+
+        # ── Zone filter row ──────────────────────────────────────────────
+        zone_header = QLabel("Zone")
+        zone_header.setStyleSheet("color: #6e7a8e; font-size: 11px; font-weight: bold;")
+        main.addWidget(zone_header)
+
+        zone_row, self._zone_btns = _make_filter_row(_FIXED_ZONES)
+        for label, btn in self._zone_btns.items():
+            btn.clicked.connect(lambda _, l=label: self._on_zone_filter(l))
+        main.addLayout(zone_row)
+
+        # ── Scrollable entity grid ───────────────────────────────────────
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setStyleSheet("background: transparent; border: none;")
+
+        self._grid_widget = QWidget()
+        self._grid_widget.setStyleSheet("background: transparent;")
+        self._grid_layout = QGridLayout(self._grid_widget)
+        self._grid_layout.setSpacing(20)
+        self._grid_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self._scroll.setWidget(self._grid_widget)
+        main.addWidget(self._scroll)
+
+        # Show "loading" initially
+        self._show_grid_message("⏳ Loading devices…", "#6e7a8e")
+
+    def _build_header(self, parent_layout: QVBoxLayout):
         header = QHBoxLayout()
-        
-        text_layout = QVBoxLayout()
+
+        text = QVBoxLayout()
         title = TitleLabel("Environmental Control", self)
         title.setStyleSheet("font-size: 28px; font-weight: bold; color: white;")
-        
-        sub = BodyLabel("Localized automation interface.", self)
+        sub = BodyLabel("Unified device control across all providers.", self)
         sub.setStyleSheet("color: #6e7a8e; font-size: 14px;")
-        
-        text_layout.addWidget(title)
-        text_layout.addWidget(sub)
-        
-        header.addLayout(text_layout)
+        text.addWidget(title)
+        text.addWidget(sub)
+        header.addLayout(text)
         header.addStretch()
-        
-        # Refresh Button
+
         refresh_btn = ToolButton(FIF.SYNC, self)
-        refresh_btn.setToolTip("Refresh Devices")
-        refresh_btn.clicked.connect(self._load_devices)
+        refresh_btn.setToolTip("Refresh all providers")
+        refresh_btn.clicked.connect(self._on_refresh)
         header.addWidget(refresh_btn)
-        
         header.addSpacing(10)
 
-        # HA Bubble
-        ha_bubble = QLabel("•  PERIMETER SECURE") # Closest match to image, or custom text
-        # User requested: "Home Assistant coming soon!"
-        ha_bubble.setText("⬤  Home Assistant Coming Soon!")
-        ha_bubble.setStyleSheet("""
-            background-color: #0d121d; 
-            color: #33b5e5; 
-            border: 1px solid #1a2236; 
-            border-radius: 18px; 
-            padding: 8px 20px; 
-            font-weight: bold;
-            font-size: 12px;
-        """)
-        header.addWidget(ha_bubble)
-        
+        self._ha_badge = QLabel("●  Home Assistant")
+        self._ha_badge.setStyleSheet(_BADGE_BASE + "color: #6e7a8e;")
+        header.addWidget(self._ha_badge)
+
         parent_layout.addLayout(header)
 
-    def _setup_filters(self, parent_layout):
-        self.filter_layout = QHBoxLayout()
-        self.filter_layout.setSpacing(15)
-        self.filter_layout.addStretch()
-        parent_layout.addLayout(self.filter_layout)
+    # ------------------------------------------------------------------ #
+    # Loading                                                              #
+    # ------------------------------------------------------------------ #
 
-    def _update_filters(self):
-        # Clear existing filters (except stretch)
-        while self.filter_layout.count() > 1:
-            child = self.filter_layout.takeAt(0)
-            if child.widget():
-                child.widget().deleteLater()
+    def _load_entities(self):
+        try:
+            if self._fetch_thread and self._fetch_thread.isRunning():
+                return
+        except RuntimeError:
+            self._fetch_thread = None
 
-        # Add "All" + Rooms
-        rooms = ["All"] + sorted(list(self.room_groups.keys()))
-        
-        # Insert before stretch
-        for i, room in enumerate(rooms):
-            btn = QPushButton(room)
+        self._fetch_thread = _UnifiedFetchThread()
+        self._fetch_thread.done.connect(self._on_entities_loaded)
+        self._fetch_thread.finished.connect(self._fetch_thread.deleteLater)
+        self._fetch_thread.start()
+
+    def _on_entities_loaded(self, entities: list):
+        if self._destroyed:
+            return
+        self._all_entities = entities
+
+        # Build provider filter buttons from loaded providers
+        self._rebuild_provider_row(entities)
+
+        if not entities:
+            self._show_grid_message("No devices found.", "#6e7a8e")
+            return
+
+        self._rebuild_grid()
+
+    def _rebuild_provider_row(self, entities: list):
+        """Repopulate provider filter buttons based on providers seen in entities."""
+        # Clear existing buttons (keep the stretch at the end)
+        while self._provider_row_layout.count() > 1:
+            item = self._provider_row_layout.takeAt(0)
+            if item and item.widget():
+                item.widget().deleteLater()
+        self._provider_row_btns.clear()
+
+        # Collect unique provider display names
+        seen: dict[str, str] = {"All": "All"}  # display → provider_id
+        try:
+            from core.unified_entities import unified_entity_service
+            for p in unified_entity_service.get_providers():
+                if p.enabled:
+                    seen[p.name] = p.id
+        except Exception:
+            pass
+        # Fallback: derive names from entities
+        for e in entities:
+            pname = e.provider.replace("_", " ").title()
+            if pname not in seen:
+                seen[pname] = e.provider
+        self._provider_names = seen
+
+        for i, (display, _) in enumerate(seen.items()):
+            btn = QPushButton(display)
             btn.setCheckable(True)
-            btn.clicked.connect(lambda checked, r=room: self._filter_grid(r))
-            
-            # Style based on active state (handled in _filter_grid primarily, but set initial)
-            if i == 0:
-                btn.setChecked(True)
-                self.current_filter = room
-            
-            # Custom Style
-            btn.setStyleSheet(f"""
-                QPushButton {{
-                    background-color: #1a2236; 
-                    color: #6e7a8e; 
-                    border-radius: 15px; 
-                    padding: 8px 20px;
-                    border: none;
-                    font-weight: bold;
-                }}
-                QPushButton:checked {{
-                    background-color: #33b5e5; 
-                    color: #0f1524; 
-                }}
-                QPushButton:hover {{
-                    background-color: #232d45;
-                }}
-            """)
-            self.filter_layout.insertWidget(i, btn)
+            btn.setChecked(display == self._filter_provider)
+            btn.setStyleSheet(_BTN_FILTER)
+            btn.clicked.connect(lambda _, d=display: self._on_provider_filter(d))
+            self._provider_row_btns[display] = btn
+            self._provider_row_layout.insertWidget(
+                self._provider_row_layout.count() - 1, btn
+            )
 
-    def _filter_grid(self, room_name):
-        # Update button styles logic:
-        # Iterate buttons, set checked only if text matches
-        for i in range(self.filter_layout.count() - 1): # exclude stretch
-            btn = self.filter_layout.itemAt(i).widget()
-            if isinstance(btn, QPushButton): # Safety check
-                if btn.text() == room_name:
-                    btn.setChecked(True)
-                else:
-                    btn.setChecked(False)
+    # ------------------------------------------------------------------ #
+    # Filters                                                              #
+    # ------------------------------------------------------------------ #
 
-        # Clear Grid
-        for i in reversed(range(self.grid_layout.count())): 
-            self.grid_layout.itemAt(i).widget().setParent(None)
+    def _on_provider_filter(self, label: str):
+        self._filter_provider = label
+        for lbl, btn in self._provider_row_btns.items():
+            btn.setChecked(lbl == label)
+        self._rebuild_grid()
 
-        # Get devices
-        if room_name == "All":
-            devices = self.all_devices
+    def _on_type_filter(self, label: str):
+        self._filter_type = label
+        for lbl, btn in self._type_btns.items():
+            btn.setChecked(lbl == label)
+        self._rebuild_grid()
+
+    def _on_zone_filter(self, label: str):
+        self._filter_zone = label
+        for lbl, btn in self._zone_btns.items():
+            btn.setChecked(lbl == label)
+        self._rebuild_grid()
+
+    def _matches_filters(self, entity) -> bool:
+        # Provider filter
+        if self._filter_provider != "All":
+            target_id = self._provider_names.get(self._filter_provider, "")
+            if entity.provider != target_id:
+                return False
+        # Type filter
+        if self._filter_type != "All":
+            type_id = next(
+                (k for k, v in _TYPE_LABELS.items() if v == self._filter_type),
+                None
+            )
+            if type_id and entity.type != type_id:
+                return False
+        # Zone filter
+        if self._filter_zone != "All":
+            if entity.zone != self._filter_zone:
+                return False
+        return True
+
+    # ------------------------------------------------------------------ #
+    # Grid rebuild                                                         #
+    # ------------------------------------------------------------------ #
+
+    def _rebuild_grid(self):
+        if self._destroyed:
+            return
+        self._clear_grid()
+
+        from core.unified_entities import unified_entity_service
+        from gui.components.entity_cards import entity_card_for
+
+        filtered = [e for e in self._all_entities if self._matches_filters(e)]
+
+        if not filtered:
+            self._show_grid_message("No devices match the selected filters.", "#6e7a8e")
+            return
+
+        row = col = 0
+        new_camera_cards = []
+        for entity in filtered:
+            if self._destroyed:
+                return
+            try:
+                card = entity_card_for(entity, unified_entity_service, self._grid_widget)
+                self._grid_layout.addWidget(card, row, col)
+                if hasattr(card, "stop"):  # camera cards
+                    new_camera_cards.append(card)
+                col += 1
+                if col >= 3:
+                    col = 0
+                    row += 1
+            except Exception as ex:
+                print(f"[HomeAutomation] Card creation failed for {entity.id}: {ex}")
+
+        self._camera_cards = new_camera_cards
+
+    def _clear_grid(self):
+        """Stop camera timers and remove all widgets from the grid."""
+        for card in self._camera_cards:
+            try:
+                card.stop()
+            except Exception:
+                pass
+        self._camera_cards.clear()
+
+        if not hasattr(self, "_grid_layout"):
+            return
+        try:
+            while self._grid_layout.count():
+                item = self._grid_layout.takeAt(0)
+                if item is None:
+                    break
+                w = item.widget()
+                if w is not None:
+                    w.deleteLater()
+        except RuntimeError:
+            pass
+
+    def _show_grid_message(self, text: str, color: str):
+        self._clear_grid()
+        lbl = QLabel(text)
+        lbl.setAlignment(Qt.AlignCenter)
+        lbl.setStyleSheet(f"color: {color}; font-size: 14px; font-weight: bold;")
+        self._grid_layout.addWidget(lbl, 0, 0)
+
+    # ------------------------------------------------------------------ #
+    # HA badge                                                             #
+    # ------------------------------------------------------------------ #
+
+    def _start_badge_check(self):
+        self._badge_thread = _HABadgeThread()
+        self._badge_thread.result.connect(self._on_badge_result)
+        self._badge_thread.finished.connect(self._badge_thread.deleteLater)
+        self._badge_thread.start()
+
+    def _on_badge_result(self, enabled: bool, connected: bool):
+        if not enabled:
+            self._ha_badge.setText("●  Home Assistant")
+            self._ha_badge.setStyleSheet(_BADGE_BASE + "color: #6e7a8e;")
+        elif connected:
+            self._ha_badge.setText("●  Connected")
+            self._ha_badge.setStyleSheet(_BADGE_BASE + "color: #4CAF50;")
         else:
-            devices = self.room_groups.get(room_name, [])
+            self._ha_badge.setText("●  Disconnected")
+            self._ha_badge.setStyleSheet(_BADGE_BASE + "color: #f44336;")
 
-        if not devices:
-            return
+    # ------------------------------------------------------------------ #
+    # Refresh / cleanup                                                    #
+    # ------------------------------------------------------------------ #
 
-        row = 0
-        col = 0
-        max_cols = 3 
-        
-        for dev in devices:
-            card = DeviceCard(dev)
-            self.grid_layout.addWidget(card, row, col)
-            
-            col += 1
-            if col >= max_cols:
-                col = 0
-                row += 1
+    def _on_refresh(self):
+        self._show_grid_message("⏳ Refreshing…", "#6e7a8e")
+        self._start_badge_check()
+        self._load_entities()
 
-    def _load_devices(self):
-        # Skip if already loading
-        if hasattr(self, 'loader') and self.loader and self.loader.isRunning():
-            print("[HomeAutomation] Skipping - discovery already in progress")
-            return
-            
-        self.loader = DataFetchThread()
-        self.loader.devices_found.connect(self._on_devices_loaded)
-        self.loader.finished.connect(self.loader.deleteLater)
-        self.loader.start()
-        
-    def _on_devices_loaded(self, devices):
-        self.all_devices = devices
-        self.room_groups = {}
-        
-        # Categorize
-        keywords = {
-            "Office": ["office", "desk", "work", "pc", "monitor"],
-            "Living Room": ["living", "sofa", "tv", "lounge"],
-            "Kitchen": ["kitchen", "dining", "cook", "oven", "fridge"],
-            "Bedroom": ["bed", "sleep", "night"],
-            "Exterior": ["exterior", "garden", "patio", "porch", "garage"],
-            "Hallway": ["hall", "corridor", "stairs"]
-        }
-        
-        for dev in devices:
-            alias = dev['alias'].lower()
-            assigned = False
-            for room, keys in keywords.items():
-                if any(k in alias for k in keys):
-                    if room not in self.room_groups:
-                        self.room_groups[room] = []
-                    self.room_groups[room].append(dev)
-                    assigned = True
-                    break # Assign to first matching room
-            
-            if not assigned:
-                if "Other" not in self.room_groups:
-                    self.room_groups["Other"] = []
-                self.room_groups["Other"].append(dev)
-                
-        # Update UI components
-        self._update_filters()
-        self._filter_grid("All")
+    def _on_language_changed(self, _lang: str = ""):
+        pass  # Filter labels are not i18n-translated (matched against ADA type constants)
+
+    def _cleanup(self):
+        self._destroyed = True
+        self._clear_grid()
+
+    def closeEvent(self, event):
+        self._destroyed = True
+        self._clear_grid()
+        super().closeEvent(event)

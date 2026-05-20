@@ -27,10 +27,16 @@ from gui.tabs.planner import PlannerTab
 from gui.tabs.settings import SettingsTab
 from gui.tabs.briefing import BriefingView
 from gui.tabs.browser import BrowserTab
+from gui.tabs.cad import CadTab
 from gui.tabs.home_automation import HomeAutomationTab
+from gui.tabs.printers import PrintersTab
+from gui.tabs.skills import SkillsTab
+from gui.tabs.memory import MemoryTab
+from gui.tabs.senses import SensesTab
 from gui.components.system_monitor import SystemMonitor
 from gui.components.voice_indicator import VoiceIndicator
 from core.llm import preload_models
+from core.i18n import tr
 
 
 class ModelPreloaderThread(QThread):
@@ -203,7 +209,7 @@ class MainWindow(FluentWindow):
         self.dashboard_view = DashboardView()
         self.dashboard_view.setObjectName("dashboardInterface")
         self.dashboard_view.navigate_to.connect(self._navigate_to_tab)
-        self.addSubInterface(self.dashboard_view, FIF.LAYOUT, "Dashboard")
+        self.addSubInterface(self.dashboard_view, FIF.LAYOUT, tr("nav.dashboard"))
 
         # Lazy load other tabs
         self.chat_lazy = LazyTab(ChatTab, "chatInterface")
@@ -213,18 +219,28 @@ class MainWindow(FluentWindow):
         self.briefing_view.setObjectName("briefingInterface")
 
         self.home_lazy = LazyTab(HomeAutomationTab, "homeInterface")
+        self.cad_lazy = LazyTab(CadTab, "cadInterface")
         self.browser_lazy = LazyTab(BrowserTab, "browserInterface")
-        
-        self.addSubInterface(self.chat_lazy, FIF.CHAT, "Chat")
-        self.addSubInterface(self.planner_lazy, FIF.CALENDAR, "Planner")
-        self.addSubInterface(self.briefing_view, FIF.DATE_TIME, "Briefing")
-        self.addSubInterface(self.home_lazy, FIF.HOME, "Home Auto")
-        self.addSubInterface(self.browser_lazy, FIF.GLOBE, "Web Agent")
-        
+        self.printers_lazy = LazyTab(PrintersTab, "printersInterface")
+        self.skills_lazy = LazyTab(SkillsTab, "skillsInterface")
+        self.memory_lazy = LazyTab(MemoryTab, "memoryInterface")
+        self.senses_lazy = LazyTab(SensesTab, "sensesInterface")
+
+        self.addSubInterface(self.chat_lazy, FIF.CHAT, tr("nav.chat"))
+        self.addSubInterface(self.planner_lazy, FIF.CALENDAR, tr("nav.planner"))
+        self.addSubInterface(self.briefing_view, FIF.DATE_TIME, tr("nav.briefing"))
+        self.addSubInterface(self.home_lazy, FIF.HOME, tr("nav.home"))
+        self.addSubInterface(self.cad_lazy, FIF.CODE, tr("nav.cad"))
+        self.addSubInterface(self.browser_lazy, FIF.GLOBE, tr("nav.browser"))
+        self.addSubInterface(self.printers_lazy, FIF.TILES, tr("nav.printers"))
+        self.addSubInterface(self.skills_lazy, FIF.BOOK_SHELF, tr("nav.skills"))
+        self.addSubInterface(self.memory_lazy, FIF.HISTORY, tr("nav.memory"))
+        self.addSubInterface(self.senses_lazy, FIF.HEADPHONE, tr("nav.senses"))
+
         # Settings at bottom
         self.settings_lazy = LazyTab(SettingsTab, "settingsInterface")
         self.addSubInterface(
-            self.settings_lazy, FIF.SETTING, "Settings",
+            self.settings_lazy, FIF.SETTING, tr("nav.settings"),
             NavigationItemPosition.BOTTOM
         )
         
@@ -300,6 +316,8 @@ class MainWindow(FluentWindow):
             elif obj_name == "browserInterface":
                 # No signals to connect for browser yet
                 pass
+            elif obj_name == "printersInterface":
+                pass
                 
         self.set_status("Ready")
     
@@ -342,13 +360,81 @@ class MainWindow(FluentWindow):
         """Handle application close event."""
         print("[App] Closing application, unloading models...")
         self.set_status("Closing...")
-        
-        # Stop voice assistant
+
+        # 1. Stop any active chat generation so its QThread can exit cleanly
+        if hasattr(self, "handlers"):
+            if self.handlers._stop_event:
+                self.handlers._stop_event.set()
+            try:
+                if self.handlers._thread and self.handlers._thread.isRunning():
+                    self.handlers._thread.quit()
+                    self.handlers._thread.wait(3000)
+            except RuntimeError:
+                pass  # QThread C++ object already deleted via deleteLater
+
+        # 2. Stop model preloader thread if still running
+        try:
+            if hasattr(self, "preloader_thread") and self.preloader_thread.isRunning():
+                self.preloader_thread.quit()
+                self.preloader_thread.wait(5000)
+        except RuntimeError:
+            pass
+
+        # 3. Stop all background timers BEFORE Qt starts destroying widgets.
+        # The home automation silent-refresh timer fires every 30s and calls
+        # _filter_ha_grid which dereferences Qt C++ objects — if those are
+        # already deleted, Python segfaults at the C++ level.
+        # home_lazy: call _cleanup() which stops ha_tab._refresh_timer (nested widget)
+        home_lazy = getattr(self, "home_lazy", None)
+        if home_lazy and home_lazy.actual_widget:
+            try:
+                home_lazy.actual_widget._cleanup()
+            except Exception:
+                pass
+
+        for lazy_attr in ("cad_lazy", "browser_lazy", "printers_lazy"):
+            lazy = getattr(self, lazy_attr, None)
+            if lazy and lazy.actual_widget:
+                w = lazy.actual_widget
+                for timer_name in ("_refresh_timer", "_timer", "_poll_timer"):
+                    t = getattr(w, timer_name, None)
+                    if t is not None:
+                        try:
+                            t.stop()
+                        except RuntimeError:
+                            pass
+
+        # 4. Stop voice assistant (recorder.shutdown has 8s timeout in stt.py)
         if VOICE_ASSISTANT_ENABLED:
             voice_assistant.stop()
-        
-        unload_all_models(sync=True)
+
+        # 5. Kill any loky/joblib process pool before Python atexit runs.
+        try:
+            from loky import get_reusable_executor
+            get_reusable_executor().shutdown(wait=False, kill_workers=True)
+        except Exception:
+            pass
+
+        # 6. Release PyTorch CUDA resources — prevents /mp-* semaphore leak
+        # caused by torch.multiprocessing workers created by RealTimeSTT.
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+        # 7. Fire-and-forget model unload — Ollama reclaims VRAM on its own
+        unload_all_models(sync=False)
         event.accept()
+
+        # 8. Force-kill the process: RealtimeSTT daemon threads (pvporcupine,
+        # tqdm monitor, whisper subprocess) cannot be joined and segfault when
+        # Python's interpreter teardown frees their memory. os._exit bypasses
+        # atexit/thread cleanup — all data was already saved above.
+        import os as _os
+        _os._exit(0)
 
 
 def create_app():

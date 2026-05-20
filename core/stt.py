@@ -39,7 +39,18 @@ class STTListener:
             import torch
             
             print(f"{CYAN}[STT] Loading RealTimeSTT...{RESET}")
-            
+
+            # Pre-trust silero-vad so RealTimeSTT's VAD engine doesn't fail
+            # with "Untrusted repository" on newer PyTorch versions.
+            try:
+                torch.hub.load(
+                    "snakers4/silero-vad", "silero_vad",
+                    trust_repo=True, verbose=False
+                )
+                print(f"{CYAN}[STT] silero-vad pre-loaded (trusted){RESET}")
+            except Exception as _e:
+                print(f"{GRAY}[STT] silero-vad pre-load skipped: {_e}{RESET}")
+
             # Check CUDA availability
             cuda_available = torch.cuda.is_available()
             if cuda_available:
@@ -158,14 +169,25 @@ class STTListener:
             self.running = False
     
     def stop(self):
-        """Stop listening."""
+        """Stop listening and wait for the thread to fully terminate."""
         self.running = False
-        if self.recorder:
-            try:
-                print(f"{CYAN}[STT] Shutting down recorder...{RESET}")
-                self.recorder.shutdown()
-            except Exception as e:
-                print(f"{GRAY}[STT] Error stopping recorder: {e}{RESET}")
-        if self.listening_thread:
-            self.listening_thread.join(timeout=2.0)
+        recorder = self.recorder
+        self.recorder = None  # detach early so _run_listener exits
+        if recorder:
+            # recorder.shutdown() can block indefinitely on audio hardware;
+            # run it in a daemon thread and abandon it after 8 seconds.
+            def _shutdown():
+                try:
+                    recorder.shutdown()
+                except Exception:
+                    pass
+            t = threading.Thread(target=_shutdown, daemon=True)
+            t.start()
+            t.join(timeout=8.0)
+            if t.is_alive():
+                print(f"{GRAY}[STT] recorder.shutdown() did not return in 8s — abandoning{RESET}")
+        if self.listening_thread and self.listening_thread.is_alive():
+            self.listening_thread.join(timeout=5.0)
+            if self.listening_thread.is_alive():
+                print(f"{GRAY}[STT] Thread still alive after 5s — forcing exit{RESET}")
         print(f"{CYAN}[STT] Listener stopped{RESET}")

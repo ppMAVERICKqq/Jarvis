@@ -10,19 +10,25 @@ from typing import Optional
 from PySide6.QtCore import QObject, Signal
 
 from config import (
-    RESPONDER_MODEL, OLLAMA_URL, MAX_HISTORY, GRAY, RESET, CYAN, GREEN, WAKE_WORD
+    RESPONDER_MODEL, OLLAMA_URL, MAX_HISTORY, GRAY, RESET, CYAN, GREEN, WAKE_WORD,
+    FUNCTIONS
 )
 from core.stt import STTListener
-from core.llm import route_query, should_bypass_router, http_session
+from core.llm import http_session
 from core.model_persistence import ensure_qwen_loaded, mark_qwen_used, unload_qwen
 from core.tts import tts, SentenceBuffer
 from core.function_executor import executor as function_executor
+from core.semantic_router import get_route as semantic_route
+from core.skill_manager import skill_manager
 
 # Functions that are actions (not passthrough)
 ACTION_FUNCTIONS = {
-    "control_light", "set_timer", "set_alarm", 
+    "control_light", "set_timer", "set_alarm",
     "create_calendar_event", "add_task", "web_search"
 }
+
+# Semantic routes that bypass Function Gemma entirely
+SEMANTIC_BYPASS = {"qwen_basic", "qwen_thinking"}
 
 
 class VoiceAssistant(QObject):
@@ -140,56 +146,154 @@ class VoiceAssistant(QObject):
     def _process_query(self, user_text: str):
         """Process user query through the pipeline."""
         try:
-            # Step 1: Route through Function Gemma
-            if should_bypass_router(user_text):
-                func_name = "nonthinking"
-                params = {"prompt": user_text}
-            else:
-                func_name, params = route_query(user_text)
-            
-            print(f"{GRAY}[VoiceAssistant] Routed to: {func_name}{RESET}")
-            
-            # Step 2: Handle based on function type
-            if func_name in ACTION_FUNCTIONS:
-                # Execute action function
-                result = function_executor.execute(func_name, params)
-                response_text = result.get("message", "Done.")
-                
-                # Emit GUI update signals for specific actions
-                if func_name == "set_timer" and result.get("success"):
-                    seconds = result.get("data", {}).get("seconds", 0)
-                    label = result.get("data", {}).get("label", "Timer")
-                    self.timer_set.emit(seconds, label)
-                elif func_name == "set_alarm" and result.get("success"):
-                    self.alarm_added.emit()
-                elif func_name == "create_calendar_event" and result.get("success"):
-                    self.calendar_updated.emit()
-                elif func_name == "add_task" and result.get("success"):
-                    self.task_added.emit()
-                
-                # Generate Qwen response with context
-                self._generate_response_with_context(func_name, result, user_text)
-                
-            elif func_name == "get_system_info":
-                # Get system info
-                result = function_executor.execute(func_name, params)
-                self._generate_response_with_context(func_name, result, user_text, enable_thinking=True)
-                
-            elif func_name in ("thinking", "nonthinking"):
-                # Direct Qwen passthrough
-                enable_thinking = (func_name == "thinking")
-                self._stream_qwen_response(user_text, enable_thinking)
-            
-            else:
-                # Fallback to nonthinking
+            # ── Step 1: Semantic Router (fast, ~5ms) ──────────────────
+            semantic = semantic_route(user_text)
+
+            print(f"{GRAY}[VoiceAssistant] Semantic: {semantic}{RESET}")
+
+            # ── Step 2: Route based on semantic decision ───────────────
+
+            if semantic == "qwen_basic":
+                # Simple conversation → Qwen direct, no thinking
                 self._stream_qwen_response(user_text, False)
-                
+                return
+
+            if semantic == "qwen_thinking":
+                # Complex reasoning → Qwen with thinking
+                self._stream_qwen_response(user_text, True)
+                return
+
+            if semantic == "vision":
+                print(f"{CYAN}[VoiceAssistant] → Vision{RESET}")
+                self._handle_vision(user_text)
+                return
+
+            if semantic == "cad_generation":
+                # CAD model generation → CAD Agent (future)
+                print(f"{CYAN}[VoiceAssistant] → CAD Agent (not yet implemented){RESET}")
+                self._stream_qwen_response(
+                    f"L'utilisateur veut: {user_text}. Dis-lui que la génération 3D est en cours d'intégration.", False
+                )
+                return
+
+            if semantic == "print_control":
+                print(f"{CYAN}[VoiceAssistant] → Printer Agent{RESET}")
+                self._handle_print_control(user_text)
+                return
+
+            # ── Step 3: function_gemma → Ollama tool-calling (no ML router) ──
+            self._handle_function_call(user_text)
+
         except Exception as e:
             error_msg = f"Error processing query: {e}"
             print(f"{GRAY}[VoiceAssistant] {error_msg}{RESET}")
             self.error_occurred.emit(error_msg)
             self.processing_finished.emit()
     
+    def _handle_function_call(self, user_text: str):
+        """Dispatch via Ollama tool-calling — no ML router, no loky."""
+        ollama_url = OLLAMA_URL
+        model = RESPONDER_MODEL
+        try:
+            ensure_qwen_loaded()
+            mark_qwen_used()
+            resp = http_session.post(
+                f"{ollama_url}/api/chat",
+                json={
+                    "model": model,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are a function dispatcher. You MUST call one of the available tools. "
+                                "NEVER respond with plain text. "
+                                "For system info (disk, RAM, CPU, processes, network): call shell_exec. "
+                                "For greetings or conversational questions: call passthrough."
+                            ),
+                        },
+                        {"role": "user", "content": user_text},
+                    ],
+                    "tools": FUNCTIONS,
+                    "stream": False,
+                    "think": False,
+                },
+                timeout=90,
+            )
+            resp.raise_for_status()
+            msg = resp.json().get("message", {})
+            tool_calls = msg.get("tool_calls", [])
+        except Exception as e:
+            print(f"{GRAY}[VoiceAssistant] Tool-call failed: {e}{RESET}")
+            self._stream_qwen_response(user_text, False)
+            return
+
+        if not tool_calls:
+            self._stream_qwen_response(user_text, False)
+            return
+
+        call = tool_calls[0]
+        func_name = call["function"]["name"]
+        params = call["function"].get("arguments", {})
+        print(f"{GRAY}[VoiceAssistant] Tool call: {func_name}{RESET}")
+
+        if func_name == "passthrough":
+            self._stream_qwen_response(user_text, bool(params.get("thinking", False)))
+            return
+
+        result = function_executor.execute(func_name, params)
+
+        if func_name == "set_timer" and result.get("success"):
+            seconds = result.get("data", {}).get("seconds", 0)
+            label = result.get("data", {}).get("label", "Timer")
+            self.timer_set.emit(seconds, label)
+        elif func_name == "set_alarm" and result.get("success"):
+            self.alarm_added.emit()
+        elif func_name == "create_calendar_event" and result.get("success"):
+            self.calendar_updated.emit()
+        elif func_name == "add_task" and result.get("success"):
+            self.task_added.emit()
+
+        self._generate_response_with_context(func_name, result, user_text)
+
+    def _handle_vision(self, user_text: str):
+        """Capture webcam + describe via gemma4, then read aloud via Qwen."""
+        try:
+            from core.vision import describe
+            result = describe(prompt=user_text or "Décris ce que tu vois en détail.")
+            description = result.get("description", "")
+            if not description:
+                description = "Je ne peux pas accéder à la webcam."
+            # Speak the description directly via TTS
+            from core.tts import tts, SentenceBuffer
+            buf = SentenceBuffer()
+            sentences = buf.add(description)
+            for s in sentences:
+                tts.queue_sentence(s)
+            rem = buf.flush()
+            if rem:
+                tts.queue_sentence(rem)
+        except Exception as e:
+            print(f"{GRAY}[VoiceAssistant] Vision error: {e}{RESET}")
+        finally:
+            self.processing_finished.emit()
+
+    def _handle_print_control(self, user_text: str):
+        """Route printer-related queries to PrinterAgent via FunctionExecutor."""
+        text_lower = user_text.lower()
+
+        # Determine action from user text
+        if any(w in text_lower for w in ("pause", "mets en pause", "suspends")):
+            result = function_executor.execute("control_printer", {"action": "pause"})
+        elif any(w in text_lower for w in ("resume", "reprends", "continue", "redémarre")):
+            result = function_executor.execute("control_printer", {"action": "resume"})
+        elif any(w in text_lower for w in ("cancel", "annule", "stop", "arrête")):
+            result = function_executor.execute("control_printer", {"action": "cancel"})
+        else:
+            # Default: status query
+            result = function_executor.execute("get_print_status", {})
+
+        self._generate_response_with_context("print_control", result, user_text)
+
     def _generate_response_with_context(self, func_name: str, result: dict, user_text: str, enable_thinking: bool = False):
         """Generate Qwen response with function execution context."""
         try:
@@ -309,16 +413,19 @@ class VoiceAssistant(QObject):
                 self.messages = [self.messages[0]] + self.messages[-(max_hist-1):]
             
             self.messages.append({'role': 'user', 'content': user_text})
-            
+
+            # Inject matching skill (non-destructive copy)
+            messages_with_skill = skill_manager.inject(self.messages, user_text)
+
             # Prepare payload
             payload = {
                 "model": RESPONDER_MODEL,
-                "messages": self.messages,
+                "messages": messages_with_skill,
                 "stream": True,
                 "think": enable_thinking,
                 "keep_alive": "5m"
             }
-            
+
             sentence_buffer = SentenceBuffer()
             full_response = ""
             

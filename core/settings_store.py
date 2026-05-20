@@ -35,6 +35,44 @@ DEFAULT_SETTINGS = {
         "latitude": 40.7128,
         "longitude": -74.0060,
         "city": "New York, NY"
+    },
+    "home_assistant": {
+        "url": "",
+        "token": "",
+        "enabled": False,
+        "tts_service": "tts.piper",        # HA TTS engine entity (e.g. tts.piper, tts.google_translate)
+        "tts_target_entity": "",           # Reserved: future Settings-tab HA TTS config (distinct from runtime senses.ha_tts_entity)
+    },
+    "kasa": {
+        "enabled": True,
+        "priority": 50,
+    },
+    "k1": {
+        "ip": "",
+        "password": ""
+    },
+    "telegram": {
+        "enabled": False,
+        "token": "",
+        "owner_chat_id": "",
+        "allowed_users": []
+    },
+    "briefing": {
+        "enabled": False,
+        "hour": 7
+    },
+    "senses": {
+        "camera_index": 0,
+        "audio_input_device": -1,          # -1 = system default
+        "audio_output_device": -1,         # -1 = system default
+        "speech_output_mode": "local",     # "local" | "ha_media_player"
+        "ha_tts_entity": "",               # selected HA media_player entity_id (device id in registry)
+    },
+    "semantic_router": {
+        "embedding_model": "nomic-embed-text",
+        "confidence_threshold": 0.45,
+        "embed_timeout_s": 5.0,
+        "retry_cooldown_s": 30.0,
     }
 }
 

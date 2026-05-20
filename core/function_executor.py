@@ -2,12 +2,30 @@
 Function Executor - Executes Gemma-routed functions with actual backend calls.
 """
 
-import asyncio
 from datetime import datetime, timedelta
 from typing import Dict, Any, Optional
 from dataclasses import dataclass, field
 import threading
 import time
+import re
+import subprocess
+
+# Patterns that must never be executed regardless of context
+_SHELL_BLOCKLIST = [
+    r"format\s+[a-z]:",                      # disk format
+    r"rd\s+/s\s+/q\s+[a-z]:\\?$",           # recursive delete of drive root
+    r"rmdir\s+/s\s+/q\s+[a-z]:\\?$",
+    r"Remove-Item\s+-Recurse.*[a-z]:\\?$",   # PS recursive delete of drive root
+    r"del\s+/[fs].*\s+[a-z]:\\",            # del /f /s on drive root
+    r"shutdown\s+/[srh]",                    # system shutdown/restart/hibernate
+    r"net\s+user\s+administrator",           # privilege escalation
+    r"reg\s+delete\s+HKLM\\SYSTEM",         # critical registry deletion
+    r"bcdedit",                              # boot configuration
+    r"diskpart",                             # disk partitioning
+]
+_SHELL_BLOCKLIST_RE = [re.compile(p, re.IGNORECASE) for p in _SHELL_BLOCKLIST]
+
+from core.async_runner import run_async
 
 
 @dataclass
@@ -44,8 +62,10 @@ class FunctionExecutor:
         self.task_manager = None
         self.calendar_manager = None
         self.kasa_manager = None
+        self.ha_manager = None
         self.weather_manager = None
         self.news_manager = None
+        self.printer_agent = None
         
         # In-memory timer storage
         self.active_timers: Dict[str, ActiveTimer] = {}
@@ -73,6 +93,12 @@ class FunctionExecutor:
             self.kasa_manager = kasa_manager
         except Exception as e:
             print(f"[FunctionExecutor] KasaManager init failed: {e}")
+
+        try:
+            from core.ha_control import ha_manager
+            self.ha_manager = ha_manager
+        except Exception as e:
+            print(f"[FunctionExecutor] HAManager init failed: {e}")
         
         try:
             from core.weather import WeatherManager
@@ -85,6 +111,13 @@ class FunctionExecutor:
             self.news_manager = NewsManager()
         except Exception as e:
             print(f"[FunctionExecutor] NewsManager init failed: {e}")
+
+        try:
+            from core.printer_agent import printer_agent
+            self.printer_agent = printer_agent
+        except Exception as e:
+            print(f"[FunctionExecutor] PrinterAgent init failed: {e}")
+            self.printer_agent = None
     
     def execute(self, func_name: str, params: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -110,8 +143,14 @@ class FunctionExecutor:
                 return self._add_task(params)
             elif func_name == "web_search":
                 return self._web_search(params)
+            elif func_name == "shell_exec":
+                return self._shell_exec(params)
             elif func_name == "get_system_info":
                 return self._get_system_info()
+            elif func_name == "get_print_status":
+                return self._get_print_status()
+            elif func_name == "control_printer":
+                return self._control_printer(params)
             else:
                 return {"success": False, "message": f"Unknown function: {func_name}", "data": None}
         except Exception as e:
@@ -122,7 +161,7 @@ class FunctionExecutor:
     def _control_light(self, params: Dict) -> Dict:
         """Control smart lights via Kasa. Wrapper for async execution."""
         try:
-            return asyncio.run(self._async_control_light(params))
+            return run_async(self._async_control_light(params))
         except Exception as e:
             print(f"[FunctionExecutor] Light control failed: {e}")
             return {"success": False, "message": f"Light control failed: {e}", "data": None}
@@ -130,10 +169,71 @@ class FunctionExecutor:
     async def _async_control_light(self, params: Dict) -> Dict:
         """Async implementation of light control."""
         action = params.get("action", "toggle")
-        device_name = params.get("device_name", "light")
+        # Accept both "device_name" (executor schema) and "room" (FUNCTIONS schema in config.py)
+        device_name = params.get("device_name") or params.get("room") or "all"
         brightness = params.get("brightness")
         color = params.get("color")
-        
+
+        # --- HA priority: synchronous, returns early if HA handles the request ---
+        if (self.ha_manager
+                and self.ha_manager.is_connected
+                and self.ha_manager.entities):
+
+            device_name_lower = device_name.lower()
+            target_ids = []
+            target_names = []
+
+            if device_name_lower in ("all", "lights", "light", "everything",
+                                      "lumière", "lumières", "lampe", "lampes", "éclairage"):
+                for eid, info in self.ha_manager.entities.items():
+                    target_ids.append(eid)
+                    target_names.append(info.get("attributes", {}).get("friendly_name", eid))
+            else:
+                for eid, info in self.ha_manager.entities.items():
+                    friendly = info.get("attributes", {}).get("friendly_name", "").lower()
+                    if device_name_lower in friendly or friendly in device_name_lower:
+                        target_ids.append(eid)
+                        target_names.append(info.get("attributes", {}).get("friendly_name", eid))
+
+            if target_ids:
+                ha_colors = {
+                    "red": [255, 0, 0], "orange": [255, 165, 0], "yellow": [255, 255, 0],
+                    "green": [0, 255, 0], "cyan": [0, 255, 255], "blue": [0, 0, 255],
+                    "purple": [128, 0, 128], "pink": [255, 192, 203], "white": [255, 255, 255],
+                    "warm white": [255, 200, 150], "warm": [255, 200, 150],
+                    "cool white": [220, 220, 255], "soft white": [255, 220, 180],
+                }
+                results = []
+                for i, eid in enumerate(target_ids):
+                    name = target_names[i]
+                    success = False
+                    if action == "on":
+                        if color:
+                            rgb = ha_colors.get(color.lower())
+                            success = (self.ha_manager.turn_on(eid, rgb_color=rgb)
+                                       if rgb else self.ha_manager.turn_on(eid))
+                        else:
+                            success = self.ha_manager.turn_on(eid)
+                    elif action == "off":
+                        success = self.ha_manager.turn_off(eid)
+                    elif action == "dim" and brightness is not None:
+                        success = self.ha_manager.turn_on(eid, brightness_pct=brightness)
+                    elif action == "toggle":
+                        state = self.ha_manager.get_state(eid).get("state", "off")
+                        success = (self.ha_manager.turn_off(eid)
+                                   if state == "on" else self.ha_manager.turn_on(eid))
+                    if success:
+                        results.append(f"{action} {name}")
+
+                if results:
+                    return {
+                        "success": True,
+                        "message": ", ".join(results),
+                        "data": {"device": device_name, "action": action, "targets": target_names}
+                    }
+            # No HA match — fall through to Kasa
+
+        # --- existing Kasa logic unchanged below ---
         if not self.kasa_manager:
             return {"success": False, "message": "Kasa manager not available", "data": None}
         
@@ -154,7 +254,8 @@ class FunctionExecutor:
         target_names = []
         device_name_lower = device_name.lower()
         
-        if device_name_lower in ("all", "lights", "light", "everything"):
+        if device_name_lower in ("all", "lights", "light", "everything",
+                                  "lumière", "lumières", "lampe", "lampes", "éclairage"):
              for ip, info in devices.items():
                  target_ips.append(ip)
                  target_names.append(info.get("alias", ip))
@@ -575,6 +676,125 @@ class FunctionExecutor:
             "message": "System info retrieved",
             "data": info
         }
+
+
+    # === Printer functions ===
+
+    def _get_print_status(self) -> Dict:
+        if not self.printer_agent:
+            return {"success": False, "message": "Printer agent not available", "data": None}
+        if not self.printer_agent.is_connected:
+            return {"success": False, "message": "Printer not connected", "data": None}
+        status = self.printer_agent.get_status()
+        if not status:
+            return {"success": False, "message": "Could not retrieve printer status", "data": None}
+        pct = int(status.progress * 100)
+        elapsed = status.format_time(status.time_elapsed)
+        remaining = status.format_time(status.time_remaining)
+        msg = (
+            f"Printer is {status.state}. "
+            + (f"Printing {status.filename}, " if status.filename else "")
+            + f"{pct}% complete. "
+            + f"Elapsed: {elapsed}, remaining: {remaining}. "
+            + f"Nozzle: {status.nozzle_temp:.0f}°C / {status.nozzle_target:.0f}°C, "
+            + f"Bed: {status.bed_temp:.0f}°C / {status.bed_target:.0f}°C."
+        )
+        return {
+            "success": True,
+            "message": msg,
+            "data": {
+                "state": status.state,
+                "progress": pct,
+                "filename": status.filename,
+                "nozzle_temp": status.nozzle_temp,
+                "nozzle_target": status.nozzle_target,
+                "bed_temp": status.bed_temp,
+                "bed_target": status.bed_target,
+                "time_elapsed": elapsed,
+                "time_remaining": remaining,
+            },
+        }
+
+    def _control_printer(self, params: Dict) -> Dict:
+        action = params.get("action", "")
+        if not self.printer_agent:
+            return {"success": False, "message": "Printer agent not available", "data": None}
+        if not self.printer_agent.is_connected:
+            return {"success": False, "message": "Printer not connected", "data": None}
+        action_map = {
+            "pause": (self.printer_agent.pause_print, "Print paused"),
+            "resume": (self.printer_agent.resume_print, "Print resumed"),
+            "cancel": (self.printer_agent.cancel_print, "Print cancelled"),
+        }
+        if action not in action_map:
+            return {"success": False, "message": f"Unknown printer action: {action}", "data": None}
+        fn, success_msg = action_map[action]
+        ok = fn()
+        return {
+            "success": ok,
+            "message": success_msg if ok else f"Failed to {action} print",
+            "data": None,
+        }
+
+
+    def _shell_exec(self, params: Dict) -> Dict:
+        """Execute a shell command with safety checks (cross-platform)."""
+        import sys as _sys
+        command = params.get("command", "").strip()
+        if not command:
+            return {"success": False, "message": "No command provided.", "data": None}
+
+        # Safety: block destructive patterns
+        for pattern in _SHELL_BLOCKLIST_RE:
+            if pattern.search(command):
+                return {
+                    "success": False,
+                    "message": f"Commande bloquée pour des raisons de sécurité : '{command}'",
+                    "data": None,
+                }
+
+        timeout = min(int(params.get("timeout", 30)), 120)
+
+        if _sys.platform == "win32":
+            cmd_args = ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
+        else:
+            cmd_args = ["bash", "-c", command]
+
+        try:
+            result = subprocess.run(
+                cmd_args,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                errors="replace",
+            )
+            stdout = result.stdout.strip()
+            stderr = result.stderr.strip()
+            output = stdout or stderr or "(no output)"
+
+            # Truncate at 3000 chars to keep LLM context manageable
+            if len(output) > 3000:
+                output = output[:3000] + "\n… (output truncated)"
+
+            success = result.returncode == 0
+            return {
+                "success": success,
+                "message": output,
+                "data": {
+                    "command": command,
+                    "returncode": result.returncode,
+                    "stdout": stdout[:1500],
+                    "stderr": stderr[:500],
+                },
+            }
+        except subprocess.TimeoutExpired:
+            return {
+                "success": False,
+                "message": f"Commande interrompue après {timeout}s (timeout).",
+                "data": None,
+            }
+        except Exception as e:
+            return {"success": False, "message": f"Erreur d'exécution : {e}", "data": None}
 
 
 # Global instance

@@ -1,9 +1,9 @@
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QFrame, QLabel, 
+    QWidget, QVBoxLayout, QHBoxLayout, QFrame, QLabel,
     QListWidgetItem, QSizePolicy, QMenu
 )
-from PySide6.QtCore import Qt, QSize, QTimer, Signal
-from PySide6.QtGui import QFont, QIcon, QColor
+from PySide6.QtCore import Qt, QSize, QTimer, Signal, QThread
+from PySide6.QtGui import QFont, QIcon, QColor, QPixmap
 
 from qfluentwidgets import (
     PrimaryPushButton, PushButton, TransparentToolButton,
@@ -13,7 +13,7 @@ from qfluentwidgets import (
 
 from gui.components.message_bubble import MessageBubble
 from gui.components import ThinkingExpander
-# We will replace local ToggleSwitch with qfluentwidgets.SwitchButton
+from gui.components.camera_preview import CameraLiveWidget
 from core.history import history_manager
 
 
@@ -29,7 +29,8 @@ class ChatTab(QWidget):
     tts_toggled = Signal(bool)
     new_chat_requested = Signal()
     session_selected = Signal(str)
-    
+    vision_requested = Signal()
+
     # Session handling signals
     session_pin_requested = Signal(str)
     session_rename_requested = Signal(str, str)
@@ -130,6 +131,11 @@ class ChatTab(QWidget):
         self.user_input.setFixedHeight(40)
         input_layout.addWidget(self.user_input, 1)
 
+        self.camera_btn = TransparentToolButton(FIF.CAMERA, self)
+        self.camera_btn.setToolTip("Capturer & décrire (vision)")
+        self.camera_btn.setFixedSize(40, 40)
+        input_layout.addWidget(self.camera_btn)
+
         self.stop_btn = PrimaryPushButton(FIF.CLOSE, "Stop")
         self.stop_btn.setVisible(False)
         self.stop_btn.setFixedWidth(100)
@@ -151,6 +157,49 @@ class ChatTab(QWidget):
         self.stop_btn.clicked.connect(self.stop_generation_requested.emit)
         self.tts_toggle.checkedChanged.connect(self.tts_toggled.emit)
         self.session_list.itemClicked.connect(self._on_session_clicked)
+        self.camera_btn.clicked.connect(self._on_camera_clicked)
+
+    def _on_camera_clicked(self):
+        """Open live webcam preview panel in the chat area."""
+        self.camera_btn.setEnabled(False)
+        self._live_widget = CameraLiveWidget()
+        self._live_widget.captured.connect(self._on_live_captured)
+        self._live_widget.closed.connect(self._on_live_closed)
+
+        # Insert live widget above the input bar (before last stretch)
+        count = self.chat_container_layout.count()
+        self.chat_container_layout.insertWidget(count - 1, self._live_widget)
+        QTimer.singleShot(50, self.scroll_to_bottom)
+
+    def _on_live_captured(self, jpg_bytes: bytes):
+        """User clicked Capture — close live widget, show frozen frame, start analysis."""
+        import base64
+
+        # Remove live widget immediately
+        if hasattr(self, "_live_widget") and self._live_widget:
+            self._live_widget.deleteLater()
+            self._live_widget = None
+
+        img_b64 = base64.b64encode(jpg_bytes).decode("utf-8")
+        self._add_vision_preview(img_b64)
+        self.set_status("🤔 Analyse en cours…")
+
+        self._vision_thread = _VisionThread(jpg_bytes)
+        self._vision_thread.done.connect(self._on_vision_done)
+        self._vision_thread.start()
+
+    def _on_live_closed(self):
+        """User closed the preview without capturing."""
+        self.camera_btn.setEnabled(True)
+        self.set_status("Ready")
+        if hasattr(self, "_live_widget") and self._live_widget:
+            self._live_widget = None
+
+    def _on_vision_done(self, description: str):
+        self.camera_btn.setEnabled(True)
+        self.set_status("Ready")
+        if description:
+            self.add_message_bubble("assistant", description)
 
     def _on_send_clicked(self):
         text = self.user_input.text()
@@ -280,8 +329,68 @@ class ChatTab(QWidget):
         menu.exec(self.session_list.mapToGlobal(position))
 
     def _prompt_rename(self, session_id):
-        # We can implement a custom dialog later, for now standard input
         from PySide6.QtWidgets import QInputDialog
         new_title, ok = QInputDialog.getText(self, "Rename Chat", "Enter new name:")
         if ok and new_title.strip():
             self.session_rename_requested.emit(session_id, new_title.strip())
+
+    def _add_vision_preview(self, img_b64: str):
+        """Show a small preview of the captured webcam image in the chat."""
+        try:
+            import base64
+            raw = base64.b64decode(img_b64)
+            pixmap = QPixmap()
+            pixmap.loadFromData(raw)
+            if pixmap.isNull():
+                return
+            pixmap = pixmap.scaledToWidth(320, Qt.SmoothTransformation)
+
+            lbl = QLabel()
+            lbl.setPixmap(pixmap)
+            lbl.setStyleSheet("border-radius: 8px;")
+
+            wrapper = QWidget()
+            wrapper.setStyleSheet("background: transparent;")
+            row = QHBoxLayout(wrapper)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.addStretch()
+            row.addWidget(lbl)
+
+            count = self.chat_container_layout.count()
+            self.chat_container_layout.insertWidget(count - 1, wrapper)
+            QTimer.singleShot(50, self.scroll_to_bottom)
+        except Exception as e:
+            print(f"[ChatTab] Vision preview error: {e}")
+
+
+class _VisionThread(QThread):
+    """Sends a pre-captured JPEG frame to the vision model and emits the description."""
+    done = Signal(str)
+
+    def __init__(self, jpg_bytes: bytes):
+        super().__init__()
+        self._jpg_bytes = jpg_bytes
+
+    def run(self):
+        try:
+            import base64
+            from core.vision import _try_model, _vision_model, _VISION_MODEL_CASCADE
+            from config import OLLAMA_URL
+
+            img_b64 = base64.b64encode(self._jpg_bytes).decode("utf-8")
+            base_url = OLLAMA_URL.rstrip("/")
+            from core.vision import _DEFAULT_PROMPT
+            prompt = _DEFAULT_PROMPT
+
+            configured = _vision_model()
+            models = [configured] + [m for m in _VISION_MODEL_CASCADE if m != configured]
+
+            for m in models:
+                text = _try_model(base_url, m, prompt, img_b64)
+                if text:
+                    self.done.emit(text)
+                    return
+
+            self.done.emit("Erreur : aucun modèle vision n'a pu répondre.")
+        except Exception as e:
+            self.done.emit(f"Erreur : {e}")
